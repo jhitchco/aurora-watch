@@ -132,6 +132,22 @@ select:focus-visible{outline:2px solid var(--s1);outline-offset:1px}
 .night .kp small{font-size:11.5px;color:var(--ink-2);font-weight:400}
 .night .rw{font-size:11.5px;color:var(--ink-2);margin-top:6px;display:flex;justify-content:space-between;gap:8px}
 
+.scope{display:grid;grid-template-columns:88px repeat(7,minmax(96px,1fr));gap:5px;align-items:stretch;min-width:790px}
+.scope + .scope{margin-top:6px}
+.scope .lab{display:flex;flex-direction:column;justify-content:center;font-size:12.5px;font-weight:500}
+.scope .lab small{color:var(--muted);font-weight:400;font-size:11px}
+.scope .lab a{font-size:10.5px;color:var(--ink-2);font-weight:400}
+.sn{border:1.5px solid var(--border);border-radius:8px;padding:5px 6px;white-space:nowrap;overflow:hidden;background:var(--surface);font-size:11px;line-height:1.35;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.sn.g{border-color:var(--good)} .sn.y{border-color:var(--warn)} .sn.r{border-color:var(--crit)}
+.sn .h{display:flex;justify-content:space-between;align-items:baseline;gap:4px}
+.sn .h span{color:var(--muted);font-size:10.5px}
+.sn .h b{font-size:16px;font-weight:600}
+.sn.g .h b{color:var(--good)} .sn.y .h b{color:var(--warn)} .sn.r .h b{color:var(--crit)}
+.sn .hb{display:flex;gap:1.5px;margin-top:4px}
+.sn .hb i{flex:1;height:6px;border-radius:1.5px;background:var(--grid)}
+.sn .hb i.g{background:var(--good)} .sn .hb i.y{background:var(--warn)} .sn .hb i.r{background:var(--crit)}
+.sn.none{display:flex;align-items:center;justify-content:center;color:var(--muted)}
+
 pre.disc{
   white-space:pre-wrap;font:12.5px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;
   color:var(--ink-2);margin:0;
@@ -169,6 +185,18 @@ footer a{color:var(--ink-2)}
   <h2>Next five nights</h2>
   <p class="note" id="nightsnote">Peak Kp per night, from the SWPC 3-day forecast where it reaches and the 27-day outlook beyond it.</p>
   <div class="nights" id="nights"></div>
+</section>
+
+<section class="card">
+  <h2>Telescope outlook, next seven nights</h2>
+  <p class="note" id="scopenote">Usable share of each astronomical-dark night for imaging: hourly cloud (low cloud counted in full, high cirrus at a third), with wind, rain chance and humidity as hard stops. Row 2: usable / dark hours and average cloud. Row 3: moon lit, moon-free dark hours, and a broadband (BB) or narrowband (NB) tag.</p>
+  <div class="tblscroll" id="scopewrap"></div>
+  <div class="legend">
+    <span><i style="background:var(--good)"></i>Go, 65%+ usable</span>
+    <span><i style="background:var(--warn)"></i>Marginal, 30 to 64%</span>
+    <span><i style="background:var(--crit)"></i>Poor</span>
+    <span>Bar: one block per dark hour</span>
+  </div>
 </section>
 
 <section class="card">
@@ -275,7 +303,7 @@ footer a{color:var(--ink-2)}
 
 <footer>
   Live data: <a href="https://services.swpc.noaa.gov/" target="_blank" rel="noopener">NOAA SWPC</a> (Kp, solar wind, OVATION, 27-day outlook) and
-  <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> (cloud cover). Auto-refreshes every 5 minutes.
+  <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> (cloud, wind, humidity). Auto-refreshes every 6 hours; press Refresh for the latest.
   Geomagnetic latitudes are approximate (AACGM-style, epoch 2025) and the band model is a rule of thumb, not a substitute for looking up.
 </footer>
 
@@ -433,7 +461,10 @@ async function loadAll(){
     else { ST[k]=null; ST.err.push(k); }
   });
   if(ST.ovation) ST.ovIdx=null;               // rebuild the lookup on new data
-  ST.wx = await loadWeather().catch(()=>{ ST.err.push("weather"); return null; });
+  [ST.wx, ST.scope] = await Promise.all([
+    loadWeather().catch(()=>{ ST.err.push("weather"); return null; }),
+    loadScope().catch(()=>{ ST.err.push("telescope weather"); return null; })
+  ]);
   try{
     render();
   }catch(e){
@@ -1110,12 +1141,150 @@ function hookTooltip(root, sel, html){
   }
 }
 
+/* ===== telescope outlook ===== */
+/* Same rules as the PhotonScript 7-night forecast. Coordinates are town-level. */
+const SCOPE_SITES = [
+  {n:"Manchester", r:"New Hampshire", lat:42.99, lon:-71.46},
+  {n:"Rodeo",      r:"New Mexico",    lat:31.90, lon:-109.00},
+  {n:"Reykjavik",  r:"Iceland",       lat:64.15, lon:-21.94}
+];
+const SC_LAYER = {low:1.0, mid:0.65, high:0.35};
+const SC_CLOUD_GOOD=30, SC_CLOUD_OK=55, SC_WIND=35, SC_PRECIP=30, SC_HUM=90;
+
+function loadScope(){
+  const la=SCOPE_SITES.map(s=>s.lat).join(","), lo=SCOPE_SITES.map(s=>s.lon).join(",");
+  const u="https://api.open-meteo.com/v1/forecast?latitude="+la+"&longitude="+lo+
+          "&hourly=cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high,"+
+          "wind_speed_10m,relative_humidity_2m,precipitation_probability"+
+          "&forecast_days=9&timezone=auto";
+  return jget(u).then(r=>Array.isArray(r)? r : [r]);
+}
+
+/* low-precision sun and moon (good to about a degree, plenty for twilight and moonrise) */
+function eqToAlt(ra, dec, t, lat, lon){
+  const n=t/86400000+2440587.5-2451545;
+  const lst=(280.46061837+360.98564736629*n+lon)*D2R;
+  const h=lst-ra, la=lat*D2R;
+  return Math.asin(Math.sin(la)*Math.sin(dec)+Math.cos(la)*Math.cos(dec)*Math.cos(h))*R2D;
+}
+function sunAlt(t, lat, lon){
+  const n=t/86400000+2440587.5-2451545;
+  const g=(357.528+0.9856003*n)*D2R;
+  const lam=(280.460+0.9856474*n+1.915*Math.sin(g)+0.020*Math.sin(2*g))*D2R;
+  const eps=(23.439-0.0000004*n)*D2R;
+  const ra=Math.atan2(Math.cos(eps)*Math.sin(lam), Math.cos(lam));
+  const dec=Math.asin(Math.sin(eps)*Math.sin(lam));
+  return eqToAlt(ra, dec, t, lat, lon);
+}
+function moonEcl(t){
+  const n=t/86400000+2440587.5-2451545;
+  const L=218.316+13.176396*n, M=(134.963+13.064993*n)*D2R, F=(93.272+13.229350*n)*D2R;
+  return {lam:(L+6.289*Math.sin(M))*D2R, bet:(5.128*Math.sin(F))*D2R};
+}
+/* illuminated percent from the sun-moon elongation */
+function moonPct(t){
+  const n=t/86400000+2440587.5-2451545, g=(357.528+0.9856003*n)*D2R;
+  const ls=(280.460+0.9856474*n+1.915*Math.sin(g)+0.020*Math.sin(2*g))*D2R, m=moonEcl(t);
+  const ce=Math.cos(m.bet)*Math.cos(m.lam-ls);
+  return (1-ce)/2*100;
+}
+function moonAlt(t, lat, lon){
+  const {lam, bet}=moonEcl(t), eps=23.439*D2R;
+  const ra=Math.atan2(Math.sin(lam)*Math.cos(eps)-Math.tan(bet)*Math.sin(eps), Math.cos(lam));
+  const dec=Math.asin(Math.sin(bet)*Math.cos(eps)+Math.cos(bet)*Math.sin(eps)*Math.sin(lam));
+  return eqToAlt(ra, dec, t, lat, lon) - 0.95;   // rough topocentric parallax
+}
+/* astronomical-dark window (sun below -18) for the night starting on local evening `day` */
+function darkWindow(site, day, offMs){
+  const step=5*60000, t0=day-offMs+12*3600000;    // local noon to next local noon
+  let a=null, b=null;
+  for(let t=t0; t<=t0+24*3600000; t+=step){
+    const dark=sunAlt(t, site.lat, site.lon) < -18;
+    if(dark && a==null) a=t;
+    if(dark) b=t+step;
+  }
+  return a==null? null : {a, b};
+}
+function scHour(c, wind, hum, pp){
+  if(wind!=null && wind>SC_WIND) return 0;
+  if(pp!=null && pp>SC_PRECIP) return 0;
+  if(hum!=null && hum>SC_HUM) return 0;
+  if(c==null) return 0;
+  if(c<=SC_CLOUD_GOOD) return 1;
+  if(c<=SC_CLOUD_OK) return 0.75;
+  if(c<=75) return 0.35;
+  return 0;
+}
+function moonTag(illum, free){
+  if(illum<20 || free>=2.5) return "BB";
+  if(illum<45) return "NB+OIII";
+  return "NB";
+}
+function scopeNights(site, wx){
+  const off=(wx.utc_offset_seconds||0)*1000, hl=wx.hourly, idx={};
+  hl.time.forEach((s,i)=>idx[s]=i);
+  const v=(k,i)=> (hl[k] && hl[k][i]!=null)? hl[k][i] : null;
+  const nowLocal=Date.now()+off-6*3600000;          // before 6 am local still counts as last night
+  const d0=Date.UTC(new Date(nowLocal).getUTCFullYear(), new Date(nowLocal).getUTCMonth(), new Date(nowLocal).getUTCDate());
+  const out=[];
+  for(let k=0;k<7;k++){
+    const day=d0+k*86400000, dt=new Date(day);
+    const label=pad(dt.getUTCMonth()+1)+"-"+pad(dt.getUTCDate());
+    const w=darkWindow(site, day, off);
+    if(!w){ out.push({label, none:true}); continue; }
+    let usable=0, dark=0, clouds=[], hours=[], free=0;
+    for(let t=w.a; t<w.b; t+=3600000){
+      const step=Math.min(1,(w.b-t)/3600000);
+      dark+=step;
+      for(let q=0;q<6;q++) if(moonAlt(t+(q+0.5)*step*600000, site.lat, site.lon)<0) free+=step/6;
+      const key=new Date(t+off).toISOString().slice(0,13)+":00", i=idx[key];
+      if(i==null){ hours.push(null); continue; }
+      const tot=v("cloud_cover",i), lo=v("cloud_cover_low",i), mi=v("cloud_cover_mid",i), hi=v("cloud_cover_high",i);
+      const c=(lo==null&&mi==null&&hi==null)? tot :
+        Math.min(100, SC_LAYER.low*(lo||0)+SC_LAYER.mid*(mi||0)+SC_LAYER.high*(hi||0));
+      const s=scHour(c, v("wind_speed_10m",i), v("relative_humidity_2m",i), v("precipitation_probability",i));
+      usable+=step*s; hours.push(s);
+      if(c!=null) clouds.push(c);
+    }
+    const pct=dark? Math.round(usable/dark*100) : 0;
+    const illum=Math.round(moonPct((w.a+w.b)/2));
+    out.push({label, pct, usable, dark, hours, free, illum,
+      cloud: clouds.length? Math.round(clouds.reduce((x,y)=>x+y,0)/clouds.length) : null,
+      rating: pct>=65?"g": pct>=30?"y":"r", tag: moonTag(illum, free),
+      partial: hours.some(h=>h==null)});
+  }
+  return out;
+}
+const h1 = x => (Math.round(x*10)/10).toString().replace(/\.0$/,"");
+function renderScope(){
+  const el=document.getElementById("scopewrap");
+  if(!ST.scope){ el.innerHTML='<p class="err">Weather forecast unavailable for the telescope outlook.</p>'; return; }
+  el.innerHTML = SCOPE_SITES.map((s,si)=>{
+    const wx=ST.scope[si];
+    const nights = wx && wx.hourly ? scopeNights(s, wx) : null;
+    const lab='<div class="lab">'+s.n+'<small>'+s.r+'</small>'+
+      '<a href="https://clearoutside.com/forecast/'+s.lat.toFixed(2)+'/'+s.lon.toFixed(2)+'" target="_blank" rel="noopener">Clear Outside</a></div>';
+    if(!nights) return '<div class="scope">'+lab+'<div class="sn none" style="grid-column:span 7">unavailable</div></div>';
+    return '<div class="scope">'+lab+nights.map(n=>{
+      if(n.none) return '<div class="sn none"><span>'+n.label+'<br>no astro dark</span></div>';
+      const bars=n.hours.map(h=>'<i class="'+(h==null?"":h>=0.75?"g":h>0?"y":"r")+'"></i>').join("");
+      return '<div class="sn '+n.rating+'" title="'+n.label+': '+h1(n.usable)+' of '+h1(n.dark)+' dark hours usable'+
+        (n.partial?' (forecast runs out partway)':'')+'">'+
+        '<div class="h"><span>'+n.label+'</span><b>'+n.pct+'%</b></div>'+
+        '<div title="usable / dark hours, average cloud">'+h1(n.usable)+'/'+h1(n.dark)+'h &#9729;'+(n.cloud==null?"?":n.cloud+"%")+'</div>'+
+        '<div title="moon lit, moon-free dark hours, filter tag">&#9790;'+n.illum+'% '+h1(n.free)+'h '+n.tag+'</div>'+
+        '<div class="hb">'+bars+'</div></div>';
+    }).join("")+'</div>';
+  }).join("");
+}
+
 /* ===== render ===== */
 function render(){
   buildNext5();
   renderSites();          // sets ST.bestSite, used by the tiles
   renderTiles();
   renderNext5();
+  try{ renderScope(); }catch(e){ document.getElementById("scopewrap").innerHTML='<p class="err">Telescope outlook failed: '+String(e.message||e)+'</p>'; }
   renderGrid();
   renderPlanner();
   renderRecurrence();
@@ -1157,11 +1326,11 @@ function safeLoad(){
   loadAll().catch(e=>{
     document.getElementById("asof").innerHTML =
       '<span class="err">Could not reach the data feeds: '+String(e.message||e)+
-      '. Retrying in 5 minutes.</span>';
+      '. Retrying in 6 hours, or press Refresh.</span>';
   });
 }
 safeLoad();
-setInterval(safeLoad, 5*60*1000);
+setInterval(safeLoad, 6*3600*1000);
 </script>
 </body>
 </html>
